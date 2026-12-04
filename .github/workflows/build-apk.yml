@@ -1,9 +1,13 @@
-name: Build APK
+name: Build Vestige Info APK
 
 on:
   push:
-    branches: [ main, master ]
+    branches: [main]
+    paths: ['lib/**', 'assets/**', 'pubspec.yaml', '.github/workflows/build-apk.yml']
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -14,28 +18,90 @@ jobs:
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: '21'
 
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
           cache: true
 
-      - name: Create Android platform files
-        run: flutter create --platforms=android --org com.vestige.info --project-name vestige_info .
-
-      - name: App name
+      - name: Generate Android project files
         run: |
-          sed -i 's/android:label="vestige_info"/android:label="Vestige Info"/' android/app/src/main/AndroidManifest.xml
-          grep -q 'android.permission.INTERNET' android/app/src/main/AndroidManifest.xml || \
-            sed -i 's#<application#<uses-permission android:name="android.permission.INTERNET"/>\n    <application#' android/app/src/main/AndroidManifest.xml
+          flutter create --platforms=android --org com.vestige.info --project-name vestige_info . 2>&1 | tee ci-create.log
+          rm -f test/widget_test.dart
 
-      - run: flutter pub get
+      - name: App name, icon, permissions
+        run: |
+          M=android/app/src/main/AndroidManifest.xml
+          sed -i 's/android:label="[^"]*"/android:label="Vestige Info"/' $M
+          grep -q 'android.permission.INTERNET' $M || sed -i 's#<application#<uses-permission android:name="android.permission.INTERNET"/>\n    <application#' $M
+          for d in android/app/src/main/res/mipmap-*; do cp assets/images/app_icon.png "$d/ic_launcher.png"; done
+          cat $M
+
+      - name: Plain white launch screen
+        run: |
+          R=android/app/src/main/res
+          mkdir -p $R/drawable $R/drawable-v21 $R/values $R/values-night $R/values-v31 $R/values-night-v31
+          printf '%s\n' '<?xml version="1.0" encoding="utf-8"?>' '<layer-list xmlns:android="http://schemas.android.com/apk/res/android">' '    <item><color android:color="#FFFFFF"/></item>' '</layer-list>' > $R/drawable/launch_background.xml
+          cp $R/drawable/launch_background.xml $R/drawable-v21/launch_background.xml
+          printf '%s\n' '<?xml version="1.0" encoding="utf-8"?>' '<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">' '    <solid android:color="#00000000"/>' '    <size android:width="1dp" android:height="1dp"/>' '</shape>' > $R/drawable/splash_blank.xml
+          for v in values values-night; do
+            printf '%s\n' '<?xml version="1.0" encoding="utf-8"?>' '<resources>' \
+              '    <style name="LaunchTheme" parent="@android:style/Theme.Light.NoTitleBar">' \
+              '        <item name="android:windowBackground">@drawable/launch_background</item>' \
+              '    </style>' \
+              '    <style name="NormalTheme" parent="@android:style/Theme.Light.NoTitleBar">' \
+              '        <item name="android:windowBackground">#FFFFFF</item>' \
+              '    </style>' '</resources>' > $R/$v/styles.xml
+          done
+          for v in values-v31 values-night-v31; do
+            printf '%s\n' '<?xml version="1.0" encoding="utf-8"?>' '<resources>' \
+              '    <style name="LaunchTheme" parent="@android:style/Theme.Light.NoTitleBar">' \
+              '        <item name="android:windowBackground">@drawable/launch_background</item>' \
+              '        <item name="android:windowSplashScreenBackground">#FFFFFF</item>' \
+              '        <item name="android:windowSplashScreenAnimatedIcon">@drawable/splash_blank</item>' \
+              '    </style>' \
+              '    <style name="NormalTheme" parent="@android:style/Theme.Light.NoTitleBar">' \
+              '        <item name="android:windowBackground">#FFFFFF</item>' \
+              '    </style>' '</resources>' > $R/$v/styles.xml
+          done
+
+      - name: Get packages
+        run: flutter pub get
+
+      - name: Analyze
+        run: flutter analyze --no-fatal-infos --no-fatal-warnings 2>&1 | tee ci-analyze.log
 
       - name: Build APK
-        run: flutter build apk --release
+        run: |
+          flutter build apk --release --build-number=${{ github.run_number }} --build-name=1.0.${{ github.run_number }} 2>&1 | tee ci-build.log; test ${PIPESTATUS[0]} -eq 0
+          cp build/app/outputs/flutter-apk/app-release.apk Vestige_Info.apk
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          target_commitish: ${{ github.sha }}
+          name: Vestige Info build ${{ github.run_number }}
+          body: Vestige Info app (Flutter). Download Vestige_Info.apk below and install.
+          files: Vestige_Info.apk
+          make_latest: true
 
       - uses: actions/upload-artifact@v4
         with:
           name: Vestige-Info-APK
-          path: build/app/outputs/flutter-apk/app-release.apk
+          path: Vestige_Info.apk
+
+      - name: Save logs on failure
+        if: failure()
+        run: |
+          git config user.name "ci-bot"
+          git config user.email "ci-bot@users.noreply.github.com"
+          mkdir -p /tmp/logs && cp ci-*.log /tmp/logs/ 2>/dev/null || true
+          git fetch origin ci-logs || true
+          git checkout -B ci-logs
+          git rm -r -q --cached . || true
+          rm -rf ./* .github 2>/dev/null || true
+          cp /tmp/logs/* . 2>/dev/null || echo "no logs" > ci-none.log
+          echo "run ${{ github.run_number }} sha ${{ github.sha }}" > RUN.txt
+          git add -A && git commit -q -m "logs run ${{ github.run_number }}" && git push -f origin ci-logs
